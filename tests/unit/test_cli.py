@@ -1617,3 +1617,68 @@ def test_findings_rejects_a_grade_that_is_not_a_grade(tmp_path, monkeypatch, bad
     result = runner.invoke(app, ["findings", "--path", str(tmp_path), "--grade", bad])
     assert result.exit_code != 0
     assert "No findings" not in result.output
+
+
+# --- report --format sarif ------------------------------------------------------
+
+
+def test_sarif_report_carries_survivors_with_locations_and_drops_the_killed(tmp_path):
+    _write_config(tmp_path)
+    (tmp_path / "m.py").write_text("x = 1\n", encoding="utf-8")
+    _seed_graded_findings(tmp_path)
+
+    result = runner.invoke(app, ["report", "--path", str(tmp_path), "--format", "sarif"])
+    assert result.exit_code == 0, result.stdout
+    import json
+
+    sarif = json.loads((tmp_path / "whetstone.sarif").read_text(encoding="utf-8"))
+
+    assert sarif["version"] == "2.1.0"
+    results = sarif["runs"][0]["results"]
+    by_grade = {r["properties"]["grade"]: r for r in results}
+    # D is a verdict that the finding is NOT a defect: never an alert.
+    assert "D" not in by_grade
+    assert by_grade["A"]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] == "m.py"
+    # `requests` is a package, not a file: anchored to the config file (upload
+    # refuses a result with no location), and the message names the package.
+    fallback = by_grade[None]["locations"][0]["physicalLocation"]
+    assert fallback["artifactLocation"]["uri"] == "whetstone.yaml"
+    assert by_grade[None]["message"]["text"].startswith("[requests]")
+    assert all(r.get("locations") for r in results)
+    assert all(r["partialFingerprints"]["whetstoneDedupeKey/v1"] for r in results)
+
+
+def test_sarif_location_is_a_uri_and_accepts_the_hunts_backslashes(tmp_path):
+    from whetstone.report.sarif import _location
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a#b.py").write_text("x = 1\n", encoding="utf-8")
+    loc = _location("src\\a#b.py:1", tmp_path, " lead/")
+    assert loc["physicalLocation"]["artifactLocation"]["uri"] == "%20lead/src/a%23b.py"
+
+
+def test_sarif_keeps_whitespace_that_belongs_to_the_directory(tmp_path):
+    import subprocess
+
+    from whetstone.report.sarif import _repo_prefix
+
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    sub = tmp_path / " lead"
+    sub.mkdir()
+    assert _repo_prefix(sub) == " lead/"
+
+
+def test_sarif_parses_a_line_range_into_a_region(tmp_path):
+    from whetstone.report.sarif import _location
+
+    (tmp_path / "a.py").write_text("x\n", encoding="utf-8")
+    assert _location("a.py:3-7", tmp_path)["physicalLocation"]["region"] == {
+        "startLine": 3, "endLine": 7,
+    }
+    assert _location("gone.py:3", tmp_path) is None
+
+
+def test_report_refuses_an_unknown_format(tmp_path):
+    _write_config(tmp_path)
+    result = runner.invoke(app, ["report", "--path", str(tmp_path), "--format", "pdf"])
+    assert result.exit_code == 1
